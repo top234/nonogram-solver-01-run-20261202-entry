@@ -1,26 +1,20 @@
-// Deep Probe Nonogram Solver v2 — exact nonogram solver for make.fun.
+// Deep Probe Nonogram Solver v3.1 — exact + ADMM nonogram solver for make.fun.
 // One program answers 10 instances in a single run (node /bot/main.ts, Node 22).
 //
-// Method (deterministic: work is counted in line solves, never in wall-clock time,
-// so two runs write byte-identical output):
-//   1. Exact line propagation: every row/column clue is solved exactly with a
-//      forward/backward DP over block placements (counts, capped). A cell every
-//      feasible placement agrees on is forced; a line with no feasible placement
-//      is a contradiction. Iterated to a fixed point with dirty-line tracking.
-//   2. Full probing at shallow depth: every unknown cell is tried both ways
-//      (each trial propagates from the cell's row and column); a value that
-//      contradicts is ruled out, cells both trials agree on are forced.
-//      Probing is what cracks the random 40-50 puzzles that line propagation
-//      alone cannot finish (it forces only ~2% of cells at the root, but the
-//      forcing compounds with depth).
-//   3. Depth-first search: branch on the line with the fewest unknown cells;
-//      if its placement count is small (<= 64) branch over its placements,
-//      otherwise branch on its most balanced cell (fill fraction closest to
-//      one half, from the placement-count DP), likelier value first.
-//   4. Work budgets per puzzle by size tier (counted in line solves). A puzzle
-//      that does not solve inside its budget still gets a valid-format answer
-//      (the propagated grid, unknown cells as '.'), so every instance is
-//      answered and the entry passes the gate.
+// Method (deterministic: work is counted in line solves / ADMM iterations, never
+// in wall-clock time, so two runs write byte-identical output):
+//   1. Small/medium puzzles (max side <= 50): v2 exact solver — line propagation
+//      DP + full probing + DFS.
+//   2. Large puzzles (60-70): ADMM divide-and-concur. Two copies of the grid are
+//      projected onto the row-feasible and column-feasible sets (exact max-weight
+//      line DP), averaged into a consensus z, with a single decaying dual d:
+//      u=P_rows(z-d), v=P_cols(z+d), z=(u+v)/2, d=0.99*(d+(u-v)/2).
+//      Phase A: cold restarts from fixed seeds. Phase B: warm chains — continue
+//      ADMM from the best consensus found, which makes steady progress on puzzles
+//      cold restarts never crack. Phase C: hybrid polish — unassign the least
+//      confident cells, peel contradicted lines, finish with exact DFS.
+//   3. A puzzle that does not solve inside its budget still gets a valid-format
+//      answer, so every instance is answered and the entry passes the gate.
 //
 // No dependencies: Node 22 built-ins only. No network, no clock, no randomness.
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -487,23 +481,258 @@ function parsePuzzle(text) {
   return { W, H, rows, cols };
 }
 
+// ---------- v3.1 additions: ADMM divide-and-concur + warm chain + polish2 ----------
+// Max-weight line projection DP (pooled scratch). w[i] = gain for filling cell i.
+const _pjF = new Float64Array((MAXN + 1) * (MAXK + 1));
+const _pjCh = new Int8Array((MAXN + 1) * (MAXK + 1));
+const _pjPs = new Float64Array(MAXN + 1);
+const _pjW = new Float64Array(MAXN);
+const _pjPat = new Int8Array(MAXN);
+function projectLine(wIn, clue, out) {
+  const n = wIn.length, k = clue.length, KK = k + 1;
+  const F = _pjF, ch = _pjCh, ps = _pjPs;
+  for (let i = 0; i < n; i++) ps[i + 1] = ps[i] + wIn[i];
+  F[0] = 0;
+  for (let j = 1; j <= k; j++) F[j] = -Infinity;
+  for (let i = 1; i <= n; i++) {
+    const iK = i * KK, mK = (i - 1) * KK;
+    for (let j = 0; j <= k; j++) {
+      let best = F[mK + j];
+      let c = 0;
+      if (j >= 1) {
+        const len = clue[j - 1], s = i - len;
+        if (s >= 0) {
+          const prev = s === 0 ? (j - 1 === 0 ? 0 : -Infinity) : F[(s - 1) * KK + (j - 1)];
+          if (prev > -Infinity) {
+            const v = prev + (ps[i] - ps[s]);
+            if (v > best) { best = v; c = 1; }
+          }
+        }
+      }
+      F[iK + j] = best;
+      ch[iK + j] = c;
+    }
+  }
+  for (let i = 0; i < n; i++) out[i] = 0;
+  let i = n, j = k;
+  while (i > 0 && j > 0) {
+    if (ch[i * KK + j] === 1) {
+      const len = clue[j - 1];
+      for (let t = i - len; t < i; t++) out[t] = 1;
+      i = i - len - 1; j--;
+    } else i--;
+  }
+  return out;
+}
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// One ADMM run (divide-and-concur, single decaying dual).
+// u = P_rows(z-d), v = P_cols(z+d); z=(u+v)/2; d=0.99*(d+(u-v)/2).
+// `cap` is a shared {n} counter of ADMM iterations left across the whole set.
+// `initZ` warm-starts z (plus initNoise perturbation). Returns
+// {sol, bestZ, bestD, iters}.
+function admmRun(p, seed, cap, maxIter, initZ, initNoise) {
+  const { W, H } = p;
+  const N = W * H;
+  const z = new Float64Array(N), d = new Float64Array(N);
+  const binU = new Int8Array(N), binV = new Int8Array(N);
+  const wL = _pjW, pat = _pjPat;
+  const GAMMA = 0.99, RHO = 1;
+  const rnd = mulberry32(seed >>> 0);
+  for (let i = 0; i < N; i++) {
+    z[i] = initZ ? initZ[i] + (rnd() - 0.5) * initNoise : 0.5 + (rnd() - 0.5) * 0.5;
+    d[i] = 0;
+  }
+  let bestD = N, bestZ = null, it = 0;
+  for (; it < maxIter && cap.n > 0; it++) {
+    cap.n--;
+    for (let y = 0; y < H; y++) {
+      const base = y * W;
+      for (let xx = 0; xx < W; xx++) wL[xx] = 2 * (z[base + xx] - d[base + xx]) - 1;
+      projectLine(wL.subarray(0, W), p.rows[y], pat.subarray(0, W));
+      for (let xx = 0; xx < W; xx++) binU[base + xx] = pat[xx];
+    }
+    for (let xx = 0; xx < W; xx++) {
+      for (let y = 0; y < H; y++) wL[y] = 2 * (z[y * W + xx] + d[y * W + xx]) - 1;
+      projectLine(wL.subarray(0, H), p.cols[xx], pat.subarray(0, H));
+      for (let y = 0; y < H; y++) binV[y * W + xx] = pat[y];
+    }
+    let dis = 0;
+    for (let i = 0; i < N; i++) {
+      if (binU[i] !== binV[i]) dis++;
+      z[i] = (binU[i] + binV[i]) / 2;
+      d[i] = GAMMA * (d[i] + RHO * (binU[i] - binV[i]) / 2);
+    }
+    if (dis < bestD) { bestD = dis; bestZ = z.slice(); }
+    if (dis === 0 && verify(p, binU)) return { sol: binU.slice(), bestZ, bestD, iters: it + 1 };
+    if (it % 100 === 99) {
+      const g = new Int8Array(N);
+      for (let i = 0; i < N; i++) g[i] = z[i] >= 0.5 ? 1 : 0;
+      if (verify(p, g)) return { sol: g, bestZ, bestD, iters: it + 1 };
+    }
+  }
+  return { sol: null, bestZ, bestD, iters: it };
+}
+
+// Polish v2: from ADMM's best consensus, unassign the K least-confident cells,
+// propagate; on contradiction unassign the 8 least-confident cells of the
+// contradicted line; then exact DFS from the partial grid.
+function findContradictedLine(p, grid) {
+  const { W, H } = p;
+  const rowBuf = new Int8Array(W), colBuf = new Int8Array(H);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) rowBuf[x] = grid[y * W + x];
+    if (!solveLineLight(rowBuf, p.rows[y])) return { isRow: true, idx: y };
+  }
+  for (let x = 0; x < W; x++) {
+    for (let y = 0; y < H; y++) colBuf[y] = grid[y * W + x];
+    if (!solveLineLight(colBuf, p.cols[x])) return { isRow: false, idx: x };
+  }
+  return null;
+}
+function polish2(p, bestZ, K, budget) {
+  const { W, H } = p;
+  const N = W * H;
+  const idx = new Array(N);
+  for (let i = 0; i < N; i++) idx[i] = i;
+  idx.sort((a, b) => Math.abs(bestZ[a] - 0.5) - Math.abs(bestZ[b] - 0.5));
+  const grid = new Int8Array(N);
+  for (let i = 0; i < N; i++) grid[i] = bestZ[i] >= 0.5 ? 1 : 0;
+  for (let t = 0; t < Math.min(K, N); t++) grid[idx[t]] = -1;
+  const stats = { lineSolves: 0, nodes: 0 };
+  const ch0 = new Int32Array(N);
+  let peels = 0;
+  for (;;) {
+    const g = grid.slice();
+    const r = propagate(p, g, stats, -2, -2, ch0);
+    if (r.status === 'solved') return { sol: g, stats, peels };
+    if (r.status === 'stuck') { grid.set(g); break; }
+    const bad = findContradictedLine(p, g);
+    if (!bad || peels >= 20) return { sol: null, stats, peels };
+    peels++;
+    const cells = [];
+    if (bad.isRow) { for (let x = 0; x < W; x++) cells.push(bad.idx * W + x); }
+    else { for (let y = 0; y < H; y++) cells.push(y * W + bad.idx); }
+    cells.sort((a, b) => Math.abs(bestZ[a] - 0.5) - Math.abs(bestZ[b] - 0.5));
+    for (let t = 0; t < Math.min(8, cells.length); t++) grid[cells[t]] = -1;
+  }
+  let out = false;
+  const visit = (g) => {
+    if (out) return null;
+    stats.nodes++;
+    const gg = g.slice();
+    const st = probe(p, gg, budget, stats);
+    if (stats.lineSolves > budget) { out = true; return null; }
+    if (st === 'contradiction') return null;
+    if (st === 'solved') return gg;
+    const br = chooseBranch(p, gg, stats);
+    if (!br) return null;
+    if (br.kind === 'place') {
+      for (const pl of br.placements) {
+        const g2 = gg.slice();
+        if (br.isRow) { for (let xx = 0; xx < W; xx++) g2[br.idx * W + xx] = pl[xx]; }
+        else { for (let y = 0; y < H; y++) g2[y * W + br.idx] = pl[y]; }
+        const res = visit(g2);
+        if (res) return res;
+        if (out) return null;
+      }
+      return null;
+    }
+    for (const v of br.order) {
+      const g2 = gg.slice();
+      g2[br.cell] = v;
+      const res = visit(g2);
+      if (res) return res;
+      if (out) return null;
+    }
+    return null;
+  };
+  const sol = visit(grid);
+  return { sol, stats, peels, budgetOut: out };
+}
+
+const COLD_RESTARTS = 4;
+const COLD_MAX_ITER = 2000;
+const WARM_LINKS = 3;
+const WARM_MAX_ITER = 3000;
+const ADMM_GLOBAL_CAP = 22000;
+
 function main() {
   const inputDir = '/input';
   const outputDir = '/output';
+  const cap = { n: ADMM_GLOBAL_CAP };
+  const puzzles = [];
   for (let k = 1; k <= 10; k++) {
     const id = 'i' + String(k).padStart(3, '0');
     const p = parsePuzzle(readFileSync(join(inputDir, id, 'puzzle.txt'), 'utf8'));
-    const budget = budgetFor(Math.max(p.W, p.H));
-    const { sol } = solvePuzzle(p, budget);
-    let grid;
-    if (sol) {
-      grid = sol;
-    } else {
-      // Best effort: one bounded propagation, unknown cells as empty.
-      grid = new Int8Array(p.W * p.H).fill(-1);
-      const stats = { lineSolves: 0 };
-      propagate(p, grid, stats, -2, -2, _ch0);
-      for (let i = 0; i < grid.length; i++) if (grid[i] === -1) grid[i] = 0;
+    puzzles.push({ id, p });
+  }
+  const grids = new Array(10).fill(null);
+  const bigState = []; // {k, p, bestZ, bestD} for unsolved big puzzles
+  for (let k = 0; k < 10; k++) {
+    const { id, p } = puzzles[k];
+    const maxSide = Math.max(p.W, p.H);
+    let sol = null;
+    if (maxSide <= 50) {
+      const r = solvePuzzle(p, budgetFor(maxSide));
+      sol = r.sol;
+    }
+    if (sol) { grids[k] = sol; continue; }
+    // Phase A: cold ADMM restarts.
+    let bestZ = null, bestD = p.W * p.H + 1;
+    for (let rs = 0; rs < COLD_RESTARTS && cap.n > 0; rs++) {
+      const r = admmRun(p, (k + 1) * 100003 + rs * 7919 + 17, cap, COLD_MAX_ITER, null, 0);
+      if (r.bestD < bestD) { bestD = r.bestD; bestZ = r.bestZ; }
+      if (r.sol) { sol = r.sol; break; }
+    }
+    if (sol) { grids[k] = sol; continue; }
+    bigState.push({ k, p, bestZ, bestD });
+  }
+  // Phase B: warm chains for unsolved big puzzles, most promising first.
+  bigState.sort((a, b) => a.bestD - b.bestD);
+  for (const st of bigState) {
+    if (grids[st.k]) continue;
+    let cur = st.bestZ, sol = null;
+    for (let link = 0; link < WARM_LINKS && cap.n > 0; link++) {
+      const r = admmRun(st.p, (st.k + 1) * 99991 + link * 104729 + 5, cap, WARM_MAX_ITER, cur, 0.3);
+      if (r.sol) { sol = r.sol; break; }
+      if (r.bestD < st.bestD) { st.bestD = r.bestD; st.bestZ = r.bestZ; }
+      cur = r.bestZ || cur;
+    }
+    if (sol) grids[st.k] = sol;
+  }
+  // Phase C: polish2 on the best consensus of still-unsolved big puzzles.
+  for (const st of bigState) {
+    if (grids[st.k] || !st.bestZ) continue;
+    for (const K of [80, 200]) {
+      const pr = polish2(st.p, st.bestZ, K, 40000);
+      if (pr.sol) { grids[st.k] = pr.sol; break; }
+    }
+  }
+  // Fallback outputs (valid format, best effort).
+  for (let k = 0; k < 10; k++) {
+    const { id, p } = puzzles[k];
+    let grid = grids[k];
+    if (!grid) {
+      const st = bigState.find((s) => s.k === k);
+      if (st && st.bestZ) {
+        grid = new Int8Array(p.W * p.H);
+        for (let i = 0; i < grid.length; i++) grid[i] = st.bestZ[i] >= 0.5 ? 1 : 0;
+      } else {
+        grid = new Int8Array(p.W * p.H).fill(-1);
+        const stats = { lineSolves: 0 };
+        propagate(p, grid, stats, -2, -2, _ch0);
+        for (let i = 0; i < grid.length; i++) if (grid[i] === -1) grid[i] = 0;
+      }
     }
     const outDir = join(outputDir, id);
     mkdirSync(outDir, { recursive: true });

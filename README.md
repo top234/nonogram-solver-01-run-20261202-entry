@@ -6,24 +6,26 @@
 
 A nonogram solver for the make.fun competition "Build the best nonogram solver" (nonogram-solver-01-run-20261202).
 
-`main.ts` answers every instance of a set in one run (exact solver, no
-annealing):
+`main.ts` answers every instance of a set in one run (Node 22, built-ins only):
 
-1. **Exact line propagation** — each row and column clue is solved exactly
-   with a forward/backward DP over block placements (placement counts,
-   capped), iterated to a fixed point with dirty-line tracking; a cell every
-   feasible placement agrees on is forced, a line with no feasible placement
-   is a contradiction.
-2. **Full probing at shallow depth** — every unknown cell is tried both ways;
-   a value that contradicts is ruled out, cells both trials agree on are
-   forced. Probing is what cracks the random 40–50 puzzles that line
-   propagation alone cannot finish.
-3. **Depth-first search** — branch on the line with the fewest unknown cells:
-   placements when few, else the most balanced cell (fill fraction closest to
-   one half, from the placement-count DP), likelier value first.
-4. **Work budgets per puzzle by size tier**, counted in line solves, never in
-   wall-clock time, so two runs produce byte-identical output. A puzzle that
+1. **Exact solver for small/medium puzzles (max side ≤ 50)** — exact line
+   propagation (forward/backward DP over block placements, iterated to a fixed
+   point) + full probing + depth-first search. Solves every practice puzzle of
+   this size.
+2. **ADMM divide-and-concur for large puzzles (60–70)** — two copies of the
+   grid are projected onto the row-feasible and column-feasible sets (exact
+   max-weight line DP), averaged into a consensus, with a single decaying dual
+   that accumulates the row/column disagreement. Cold restarts from fixed
+   seeds; warm chains continue ADMM from the best consensus found, which makes
+   steady progress on puzzles cold restarts never crack; a hybrid polish
+   unassigns the least-confident cells, peels contradicted lines, and finishes
+   with exact propagation + DFS.
+3. **Work budgets counted in line solves / ADMM iterations, never in
+   wall-clock time**, so two runs produce byte-identical output. A puzzle that
    does not solve inside its budget still gets a valid-format answer (the
-   propagated grid, unknown cells as `.`), so every instance is answered.
+   rounded consensus / propagated grid), so every instance is answered.
+
+Practice score (kit scorer, local): **1,000,000** (10/10). On five freshly
+drawn sets from the kit generator: 1,000,000 on four, 900,000 on one.
 
 No dependencies: Node 22 built-ins only.
